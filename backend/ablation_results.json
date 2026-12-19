@@ -1,0 +1,64 @@
+{
+  "threshold_sweep": [
+    {
+      "method": "DKC-LLM (tau=0.70)",
+      "hit_rate": 1.0,
+      "false_reuse_count": 9,
+      "false_reuse_rate": 1.0,
+      "safe_recall": 1.0
+    },
+    {
+      "method": "DKC-LLM (tau=0.80)",
+      "hit_rate": 1.0,
+      "false_reuse_count": 9,
+      "false_reuse_rate": 1.0,
+      "safe_recall": 1.0
+    },
+    {
+      "method": "DKC-LLM (tau=0.85)",
+      "hit_rate": 1.0,
+      "false_reuse_count": 9,
+      "false_reuse_rate": 1.0,
+      "safe_recall": 1.0
+    },
+    {
+      "method": "DKC-LLM (tau=0.90)",
+      "hit_rate": 0.688,
+      "false_reuse_count": 4,
+      "false_reuse_rate": 0.444,
+      "safe_recall": 1.0
+    },
+    {
+      "method": "DKC-LLM (tau=0.95)",
+      "hit_rate": 0.375,
+      "false_reuse_count": 0,
+      "false_reuse_rate": 0.0,
+      "safe_recall": 0.857
+    },
+    {
+      "method": "DRACO (tau=0.85 + Sensitive Guard)",
+      "hit_rate": 0.312,
+      "false_reuse_count": 0,
+      "false_reuse_rate": 0.0,
+      "safe_recall": 0.714
+    }
+  ],
+  "gnn_ablation": {
+    "train_dags": 30,
+    "test_unseen_dags": 25,
+    "gnn_mae_ms": 39.64,
+    "gnn_rmse_ms": 53.42,
+    "non_gnn_mean_mae_ms": 279.55,
+    "non_gnn_mean_rmse_ms": 321.21,
+    "mae_improvement_pct": 85.8
+  },
+  "conformal_ablation": {
+    "target_coverage": 0.9,
+    "calibration_n": 120,
+    "test_trials": 300,
+    "empirical_coverage": 0.85,
+    "mean_interval_width_ms": 334.47,
+    "status": "CONFORMAL_CALIBRATED",
+    "note": "Synthetic Gaussian evaluation (separate from live Groq online calibration)."
+  }
+}

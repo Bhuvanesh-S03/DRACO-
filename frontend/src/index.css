@@ -57,7 +57,63 @@ textarea:focus-visible {
   background: rgba(247, 248, 246, 0.96);
   display: flex;
   align-items: center;
+  justify-content: space-between;
   padding: 0 clamp(20px, 4vw, 56px);
+}
+
+.history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pipeline-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -6px 0 18px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.pipeline-node {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #F7F8F6;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 700;
+  transition: all 0.2s ease;
+}
+
+.pipeline-node--active {
+  border-color: var(--accent);
+  background: #E6F4F2;
+  color: #0B625C;
+  box-shadow: 0 0 0 3px rgba(14, 118, 110, 0.14);
+}
+
+.pipeline-node--done {
+  border-color: #B7D3CF;
+  background: #F1F7F6;
+  color: #0B625C;
+}
+
+.pipeline-arrow {
+  color: #94A3B8;
+  font-weight: 700;
+  font-size: 14px;
 }
 
 .brand {

@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.compare import SessionStore, stream_comparison
+from app.core.experiments import get_experiment_store
 from app.core.llm_client import GroqClient, load_settings
 
 _LOGGER = logging.getLogger("draco")
@@ -69,6 +70,17 @@ def create_app() -> FastAPI:
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/api/experiments")
+    async def list_experiments(limit: int = 25) -> dict:
+        return {"experiments": get_experiment_store().list_recent(limit=limit)}
+
+    @app.get("/api/ablation")
+    async def get_ablation() -> dict:
+        ablation_path = Path(__file__).resolve().parents[1] / "ablation_results.json"
+        if ablation_path.is_file():
+            return json.loads(ablation_path.read_text(encoding="utf-8"))
+        return {"status": "not_run", "results": []}
 
     @app.post("/api/compare")
     async def compare(request: CompareRequest) -> StreamingResponse:

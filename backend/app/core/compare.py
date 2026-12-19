@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any, Awaitable, Callable, Optional
 
+from app.core.dkc_llm import DKCLLMCache
+from app.core.experiments import get_experiment_store
 from app.core.gnn_conformal import DAGNodeFeatures, get_gnn_predictor
 from app.core.llm_client import (
     Completion,
@@ -126,7 +128,9 @@ class SessionState:
     last_sensitive: tuple[tuple[str, ...], ...] = ((), (), (), (), ())
     last_preamble: str = ""
     optimized_cache: list[CacheEntry] = field(default_factory=list)
-    carc_cache: list[CacheEntry] = field(default_factory=list)
+    dkc_cache: DKCLLMCache = field(
+        default_factory=lambda: DKCLLMCache(threshold=0.85, ttl_seconds=86_400.0, max_entries=64)
+    )
     task_cache: dict[str, str] = field(default_factory=dict)
     history: list[ConversationTurn] = field(default_factory=list)
     stage_history: dict[str, StageEstimate] = field(default_factory=dict)
@@ -756,139 +760,97 @@ async def stream_comparison(
         return metrics
 
     async def run_base_paper() -> dict[str, Any]:
-        """CARC Base Paper Baseline (Jang et al., IEEE Access 2026):
-        Early-exit / cascade policy using a fixed surface-similarity threshold
-        WITHOUT DRACO's sensitive-signature guard, GNN predictor, or conformal gate.
+        """Faithful adaptation of DKC-LLM (Khaliq & Adebayo, IEEE Access 2026):
+        Dynamic Knowledge Caching with cosine similarity threshold (tau = 0.85),
+        24h TTL freshness check, knowledge-version drift check, and LFU/LRU eviction.
+        Uses the exact same base model (fast_model = openai/gpt-oss-20b) as Standard
+        and DRACO for fair algorithmic comparison.
         """
-        draft_model = client.settings.fast_model
-        cascade_model = client.settings.standard_model
+        model = client.settings.fast_model
         started = time.monotonic()
         first_token: list[Optional[float]] = [None]
-        norm_key = _normalize(cache_prompt)
         cur_sig = _sensitive_signature(cache_prompt)
+        knowledge_version = "v1"
 
-        # Unguarded surface-similarity early-exit (tau = 0.78)
-        best_entry: Optional[CacheEntry] = None
-        best_ratio = 0.0
-        for entry in state.carc_cache:
-            ratio = SequenceMatcher(None, entry.normalized, norm_key).ratio()
-            if ratio >= 0.78 and ratio > best_ratio:
-                best_ratio = ratio
-                best_entry = entry
+        lookup = state.dkc_cache.lookup(
+            merged_prompt if merged_prompt else prompt,
+            knowledge_version=knowledge_version,
+            current_sensitive_sig=cur_sig,
+        )
 
-        if best_entry is not None:
-            stale = best_entry.sensitive != cur_sig
-            for offset in range(0, len(best_entry.answer), 48):
-                await stream_delta("base_paper", best_entry.answer[offset:offset + 48], first_token)
-            answers_by_side["base_paper"] = best_entry.answer
-            content_check = _content_check(merged_prompt, best_entry.answer)
-            metrics = _usage_metrics(client, draft_model, 0, 0, 0, 0.0, 0.0)
+        if lookup.hit and lookup.answer is not None:
+            for offset in range(0, len(lookup.answer), 48):
+                await stream_delta("base_paper", lookup.answer[offset:offset + 48], first_token)
+            answers_by_side["base_paper"] = lookup.answer
+            content_check = _content_check(merged_prompt, lookup.answer)
+            metrics = _usage_metrics(client, model, 0, 0, 0, 0.0, 0.0)
             metrics.update({
                 "time_to_first_token_ms": round(first_token[0], 2) if first_token[0] is not None else None,
                 "total_ms": round((time.monotonic() - started) * 1000, 2),
                 "content_check": content_check,
                 "truncated": False,
-                "stale_reuse": stale,
+                "cache_hit": True,
+                "stale_reuse": lookup.stale_reuse,
+                "dkc_similarity": lookup.similarity,
+                "dkc_threshold": lookup.threshold,
+                "dkc_stats": state.dkc_cache.stats(),
                 "stage_timings_ms": stage_timings["base_paper"],
                 "stage_usage": {},
                 "execution_plan": {
-                    "route": "carc_early_exit",
-                    "reason": (
-                        f"Unguarded early-exit (sim={best_ratio:.2f} >= 0.78)"
-                        + (" — STALE REUSE DETECTED!" if stale else " (safe match).")
-                    ),
+                    "route": "dkc_cache_hit",
+                    "reason": lookup.reason,
                 },
             })
-            metadata["base_paper"]["stale_reuse"] = stale
+            metadata["base_paper"]["stale_reuse"] = lookup.stale_reuse
             metadata["base_paper"]["cache_hit"] = True
             return metrics
 
-        # Stage 1: Draft model call (same base model)
-        draft_res, _ = await timed_complete(
+        # Cache miss / TTL expired / drift detected -> execute base model call
+        result, _ = await timed_complete(
             "base_paper",
-            "carc_draft",
-            draft_model,
+            "dkc_miss_call",
+            model,
             f"{standard_context}\n\n{_FINAL_RESPONSE_INSTRUCTIONS}",
             1000,
-            None,
+            lambda value: stream_delta("base_paper", value, first_token),
         )
-        draft_check = _content_check(merged_prompt, draft_res.text)
-        total_in = draft_res.input_tokens
-        total_out = draft_res.output_tokens
-        total_calls = 1
-        total_rl = draft_res.rate_limit_wait_ms
-        total_q = draft_res.queue_wait_ms
-        draft_cost = _price(client, draft_model, draft_res.input_tokens, draft_res.output_tokens)
-        total_cost = draft_cost
-        used_model = draft_model
-        final_text = draft_res.text
-        final_finish = draft_res.finish_reason
-        route_label = "carc_draft_exit"
-        reason_label = "CARC draft confident; exited without cascading to larger model."
-
-        # Stage 2: Cascade to larger model if draft check is partial on a multi-word prompt
-        if (
-            draft_check == "partial"
-            and cascade_model != draft_model
-            and len(_WORD.findall(merged_prompt)) >= 12
-        ):
-            casc_res, _ = await timed_complete(
-                "base_paper",
-                "carc_cascade",
-                cascade_model,
-                f"{standard_context}\n\n{_FINAL_RESPONSE_INSTRUCTIONS}",
-                1000,
-                lambda value: stream_delta("base_paper", value, first_token),
-            )
-            final_text = casc_res.text
-            final_finish = casc_res.finish_reason
-            used_model = f"{draft_model} -> {cascade_model}"
-            total_calls = 2
-            total_rl += casc_res.rate_limit_wait_ms
-            total_q += casc_res.queue_wait_ms
-            total_in = _combine_tokens([total_in, casc_res.input_tokens])
-            total_out = _combine_tokens([total_out, casc_res.output_tokens])
-            casc_cost = _price(client, cascade_model, casc_res.input_tokens, casc_res.output_tokens)
-            total_cost = (
-                None if (draft_cost is None or casc_cost is None) else draft_cost + casc_cost
-            )
-            route_label = "carc_cascade"
-            reason_label = "CARC draft incomplete; cascaded to 120B tier (2 sequential calls)."
-        else:
-            for offset in range(0, len(final_text), 48):
-                await stream_delta("base_paper", final_text[offset:offset + 48], first_token)
-
-        answers_by_side["base_paper"] = final_text
-        state.carc_cache.insert(0, CacheEntry(
-            digest=hashlib.sha256(norm_key.encode("utf-8")).hexdigest(),
-            normalized=norm_key,
-            sensitive=cur_sig,
-            answer=final_text,
-        ))
-        del state.carc_cache[8:]
-
-        content_check = _content_check(merged_prompt, final_text)
-        metrics = {
-            "input_tokens": total_in,
-            "output_tokens": total_out,
-            "llm_calls": total_calls,
-            "estimated_cost_usd": total_cost,
-            "cost_label": "estimated (list price)",
-            "rate_limit_wait_ms": round(total_rl, 2),
-            "queue_wait_ms": round(total_q, 2),
-            "model": used_model,
+        answers_by_side["base_paper"] = result.text
+        state.dkc_cache.store(
+            merged_prompt if merged_prompt else prompt,
+            result.text,
+            knowledge_version=knowledge_version,
+            sensitive_sig=cur_sig,
+        )
+        content_check = _content_check(merged_prompt, result.text)
+        metrics = _usage_metrics(
+            client,
+            model,
+            result.input_tokens,
+            result.output_tokens,
+            1,
+            result.rate_limit_wait_ms,
+            result.queue_wait_ms,
+        )
+        metrics.update({
             "time_to_first_token_ms": round(first_token[0], 2) if first_token[0] is not None else None,
             "total_ms": round((time.monotonic() - started) * 1000, 2),
             "content_check": content_check,
-            "truncated": final_finish == "length",
+            "truncated": result.finish_reason == "length",
+            "cache_hit": False,
             "stale_reuse": False,
+            "dkc_similarity": lookup.similarity,
+            "dkc_threshold": lookup.threshold,
+            "dkc_stats": state.dkc_cache.stats(),
             "stage_timings_ms": stage_timings["base_paper"],
             "stage_usage": {
                 stage: dict(values)
                 for stage, values in stage_usage["base_paper"].items()
             },
-            "execution_plan": {"route": route_label, "reason": reason_label},
-        }
+            "execution_plan": {
+                "route": "dkc_miss",
+                "reason": lookup.reason,
+            },
+        })
         return metrics
 
     async def run_optimized() -> dict[str, Any]:
@@ -1280,7 +1242,7 @@ async def stream_comparison(
     }
     points: list[str] = []
     if metadata["base_paper"].get("stale_reuse"):
-        points.append("CARC unguarded early-exit triggered STALE REUSE on a modified fact/entity; DRACO detected the sensitive change and recomputed safely.")
+        points.append("DKC-LLM static cosine threshold (tau=0.85) triggered STALE REUSE on a modified fact/entity; DRACO detected the sensitive change and recomputed safely.")
     if metadata["optimized"].get("cache_hit"):
         points.append("Reused the optimized response from this session without another LLM call.")
     execution_plan = metadata["optimized"].get("execution_plan", {})
@@ -1317,4 +1279,23 @@ async def stream_comparison(
         points.append("Completed the optimized path sooner in this run.")
     if metadata["optimized"].get("characters_removed", 0):
         points.append(f"Removed {metadata['optimized']['characters_removed']} filler characters before inference.")
-    yield "summary", {"session_id": session_id, "points": points, "deltas": deltas}
+    exp_id = ""
+    try:
+        workload_tag = (
+            "cache_repeat"
+            if metadata["optimized"].get("cache_hit")
+            else ("incremental_edit" if value_changed or history else "cold_start")
+        )
+        exp_id = get_experiment_store().log_run(
+            session_id=session_id,
+            model_version=client.settings.fast_model,
+            workload_type=workload_tag,
+            prompt=prompt,
+            standard=standard,
+            dkc=base_paper,
+            draco=optimized,
+            deltas=deltas,
+        )
+    except Exception:
+        pass
+    yield "summary", {"session_id": session_id, "experiment_id": exp_id, "points": points, "deltas": deltas}
