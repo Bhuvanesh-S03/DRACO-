@@ -1,0 +1,51 @@
+defaults:
+  repetitions: 3
+  algorithms:
+    - B1
+    - B3R
+    - B4
+    - B7
+    - B8
+  budget_usd: 1.0
+  max_output_tokens: 120
+  max_concurrency: 1
+  output_directory: verification/benchmarks
+
+scenarios:
+  cloud_provider_update:
+    dag: architecture
+    base_inputs:
+      frontend_framework: React
+      frontend_language: TypeScript
+      backend_framework: FastAPI
+      backend_language: Python
+      database: PostgreSQL
+      authentication: JWT
+      authorization: RBAC
+      cache: Redis
+      cloud_provider: AWS
+      concurrent_users: 10000
+    updates:
+      cloud_provider: Azure
+
+  numeric_loan_update:
+    dag: financial_analysis
+    base_inputs:
+      request_prompt: Analyze loan eligibility with annual income Rs 10 lakh, credit score 720, and requested loan Rs 10 lakh.
+      monthly_income_inr: 83333.33
+      credit_score: 720
+      requested_loan_inr: 1000000
+    updates:
+      requested_loan_inr: 1500000
+
+  multi_field_financial_update:
+    dag: financial_analysis
+    base_inputs:
+      request_prompt: Analyze loan eligibility with annual income Rs 10 lakh, credit score 720, and requested loan Rs 10 lakh.
+      monthly_income_inr: 83333.33
+      credit_score: 720
+      requested_loan_inr: 1000000
+    updates:
+      monthly_income_inr: 100000
+      credit_score: 740
+      requested_loan_inr: 1500000

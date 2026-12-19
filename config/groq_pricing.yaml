@@ -1,0 +1,17 @@
+currency: USD
+unit: per 1,000,000 tokens
+label: estimated (list price)
+checked_on: "2026-12-14"
+models:
+  openai/gpt-oss-120b:
+    input_usd_per_million: 0.33
+    output_usd_per_million: 0.71
+    source: https://console.groq.com/docs/model/openai/gpt-oss-120b
+  qwen/qwen3.8-27b:
+    input_usd_per_million: 0.80
+    output_usd_per_million: 4.00
+    source: https://console.groq.com/docs/model/qwen/qwen3.8-27b
+  openai/gpt-oss-20b:
+    input_usd_per_million: 0.075
+    output_usd_per_million: 0.30
+    source: https://console.groq.com/docs/model/openai/gpt-oss-20b

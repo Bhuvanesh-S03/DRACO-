@@ -1,0 +1,31 @@
+defaults:
+  standard_model: openai/gpt-oss-120b
+  fast_model: openai/gpt-oss-20b
+  max_concurrency: 3
+  max_retries: 8
+  retry_after_threshold_seconds: 60
+  retry_jitter_seconds: 0.25
+  request_timeout_seconds: 60
+
+models:
+  openai/gpt-oss-120b:
+    # Observed in Groq response headers: x-ratelimit-limit-requests=100, x-ratelimit-limit-tokens=8000.
+    rpm: 100
+    rpd: 1000
+    tpm: 8000
+    tpd: null
+    reasoning_effort: "low"
+  qwen/qwen3.8-27b:
+    # Observed in Groq response headers: x-ratelimit-limit-requests=100, x-ratelimit-limit-tokens=8000.
+    rpm: 100
+    rpd: 1000
+    tpm: 8000
+    tpd: null
+    reasoning_effort: "none"
+  openai/gpt-oss-20b:
+    # Observed in Groq response headers: x-ratelimit-limit-requests=100, x-ratelimit-limit-tokens=8000.
+    rpm: 100
+    rpd: 1000
+    tpm: 8000
+    tpd: null
+    reasoning_effort: "low"

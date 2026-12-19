@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: draco-llm-optimizer
+    runtime: python
+    plan: free
+    region: oregon
+    autoDeploy: true
+    healthCheckPath: /api/health
+    buildCommand: >-
+      pip install -r backend/requirements.txt &&
+      npm --prefix frontend install &&
+      npm --prefix frontend run build
+    startCommand: uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: GROQ_MAX_CONCURRENCY
+        value: "3"
+      - key: CORS_ORIGINS
+        value: https://draco-llm-optimizer.onrender.com
