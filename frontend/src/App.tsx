@@ -1,7 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Send, Square, History, ChevronDown, ChevronUp } from 'lucide-react'
+import {
+  Send,
+  Square,
+  History,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  BarChart3,
+  ExternalLink,
+} from 'lucide-react'
 
 type Side = 'standard' | 'base_paper' | 'optimized'
 type ContentCheck = 'pass' | 'partial' | 'unavailable'
@@ -14,6 +23,7 @@ interface SideMetrics {
   llm_calls: number
   estimated_cost_usd: number | null
   rate_limit_wait_ms: number
+  queue_wait_ms?: number
   content_check: ContentCheck
   model: string
   truncated?: boolean
@@ -65,8 +75,34 @@ interface ExperimentRecord {
   standard: { total_ms: number | null; llm_calls: number | null }
   dkc_llm: { total_ms: number | null; llm_calls: number | null; stale_reuse?: boolean }
   draco: { total_ms: number | null; llm_calls: number | null; route?: string; stale_reuse?: boolean }
-  draco_beat_standard: boolean
-  draco_beat_dkc: boolean
+}
+
+interface AblationData {
+  threshold_sweep?: Array<{
+    method: string
+    hit_rate: number
+    false_reuse_count: number
+    false_reuse_rate: number
+    safe_recall: number
+  }>
+  gnn_ablation?: {
+    train_dags: number
+    test_unseen_dags: number
+    gnn_mae_ms: number
+    gnn_rmse_ms: number
+    non_gnn_mean_mae_ms: number
+    non_gnn_mean_rmse_ms: number
+    mae_improvement_pct: number
+  }
+  conformal_ablation?: {
+    target_coverage: number
+    calibration_n: number
+    test_trials: number
+    empirical_coverage: number
+    mean_interval_width_ms: number
+    status: string
+    note: string
+  }
 }
 
 const PIPELINE_STAGES = [
@@ -77,6 +113,25 @@ const PIPELINE_STAGES = [
   'Scheduler',
   'Execute',
   'Verify',
+]
+
+const SAMPLE_PROMPTS = [
+  {
+    label: 'Architecture (3 sections)',
+    text: '- Explain React frontend architecture.\n- Explain FastAPI backend architecture.\n- Explain Redis caching architecture.\n\nProvide three independent sections within 150 words.',
+  },
+  {
+    label: 'Entity Edit (Redis → Memcached)',
+    text: 'Change only Redis to Memcached while preserving the other two sections.',
+  },
+  {
+    label: 'Finance Loan (Rs 10 lakh)',
+    text: 'Analyze a loan of Rs 10 lakh at 10% annual interest for 5 years. Summarize key checks within 120 words.',
+  },
+  {
+    label: 'Numeric Edit (Rs 15 lakh)',
+    text: 'Analyze a loan of Rs 15 lakh at 10% annual interest for 5 years. Summarize key checks within 120 words.',
+  },
 ]
 
 const emptySide = (): SideState => ({
@@ -117,8 +172,11 @@ export function App() {
   const [draco, setDraco] = useState<SideState>(emptySide)
   const [summary, setSummary] = useState<Summary | null>(null)
   const [activeStage, setActiveStage] = useState<number>(-1)
+  const [guideOpen, setGuideOpen] = useState(false)
+  const [ablationOpen, setAblationOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [experiments, setExperiments] = useState<ExperimentRecord[]>([])
+  const [ablation, setAblation] = useState<AblationData | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const sessionRef = useRef(
     typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -134,19 +192,32 @@ export function App() {
         setExperiments(Array.isArray(data?.experiments) ? data.experiments : [])
       }
     } catch {
-      // Ignore transient fetch errors.
+      // ignore transient error
+    }
+  }
+
+  const fetchAblation = async () => {
+    try {
+      const res = await fetch('/api/ablation')
+      if (res.ok) {
+        const data = await res.json()
+        setAblation(data)
+      }
+    } catch {
+      // ignore transient error
     }
   }
 
   useEffect(() => {
     fetchExperiments()
+    fetchAblation()
   }, [])
 
   useEffect(() => {
     if (!running) return
     const timer = window.setInterval(() => {
       setActiveStage((prev) => (prev + 1) % PIPELINE_STAGES.length)
-    }, 320)
+    }, 300)
     return () => window.clearInterval(timer)
   }, [running])
 
@@ -192,7 +263,7 @@ export function App() {
           const payload = await response.json()
           if (typeof payload?.detail === 'string') detail = payload.detail
         } catch {
-          // Keep safe fallback.
+          // keep fallback
         }
         setError(detail)
         setRunning(false)
@@ -218,17 +289,14 @@ export function App() {
           if (!part.trim()) continue
           let eventName = ''
           const dataLines: string[] = []
-
           for (const line of part.split('\n')) {
             if (line.startsWith('event:')) eventName = line.slice(6).trim()
             if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
           }
-
           if (!dataLines.length) continue
-          const dataText = dataLines.join('\n')
           let payload: any
           try {
-            payload = JSON.parse(dataText)
+            payload = JSON.parse(dataLines.join('\n'))
           } catch {
             continue
           }
@@ -241,7 +309,10 @@ export function App() {
           if (eventName === 'first_token' && side) {
             updateSide(side, (prev) => ({
               ...prev,
-              firstTokenMs: typeof payload?.time_to_first_token_ms === 'number' ? payload.time_to_first_token_ms : prev.firstTokenMs,
+              firstTokenMs:
+                typeof payload?.time_to_first_token_ms === 'number'
+                  ? payload.time_to_first_token_ms
+                  : prev.firstTokenMs,
             }))
           } else if (eventName === 'delta' && side && typeof payload?.text === 'string') {
             updateSide(side, (prev) => ({ ...prev, text: prev.text + payload.text }))
@@ -267,7 +338,6 @@ export function App() {
             fetchExperiments()
           }
         }
-
         if (done) break
       }
     } catch (err: any) {
@@ -283,50 +353,59 @@ export function App() {
   const renderSide = (side: Side, state: SideState) => {
     const isDraco = side === 'optimized'
     const isDkc = side === 'base_paper'
-    const label = isDraco ? 'OUR ALGORITHM' : isDkc ? 'BASE PAPER · IEEE ACCESS 2026' : 'DIRECT BASELINE'
+    const kicker = isDraco
+      ? 'Proposed Algorithm'
+      : isDkc
+        ? 'Base Paper · IEEE Access 2026'
+        : 'Uncached Baseline'
     const heading = isDraco ? 'DRACO' : isDkc ? 'DKC-LLM' : 'STANDARD'
+    const subtitle = isDraco
+      ? 'GNN + Conformal + Guarded Reuse'
+      : isDkc
+        ? 'Cosine Cache (τ = 0.85) · TTL · Drift'
+        : 'Direct Full Execution'
     const check = state.metrics?.content_check
     const isEmpty = !state.text && !state.error
     const route = state.metrics?.execution_plan?.route
 
     return (
       <article
-        className={`answer-panel ${isDraco ? 'answer-panel--optimized' : isDkc ? 'answer-panel--carc' : ''} ${isEmpty ? 'answer-panel--empty' : ''}`}
+        className={`panel ${isDraco ? 'panel--draco' : isDkc ? 'panel--dkc' : 'panel--std'} ${isEmpty ? 'panel--empty' : ''}`}
         aria-label={`${heading} response`}
       >
-        <header className="answer-panel__header">
+        <header className="panel__header">
           <div>
-            <p className="answer-panel__label">{label}</p>
+            <p className="panel__kicker">{kicker}</p>
             <h2>{heading}</h2>
-            {state.metrics?.model && (
-              <p className="model-label">
-                {state.metrics.model}{route ? ` · ${route}` : ''}
-                {isDkc && typeof state.metrics.dkc_similarity === 'number'
-                  ? ` · cos=${state.metrics.dkc_similarity.toFixed(2)}`
-                  : ''}
-              </p>
-            )}
+            <p className="panel__subtitle">
+              {subtitle}
+              {state.metrics?.model ? ` · ${state.metrics.model}` : ''}
+              {route ? ` · ${route}` : ''}
+              {isDkc && typeof state.metrics?.dkc_similarity === 'number'
+                ? ` · cos=${state.metrics.dkc_similarity.toFixed(2)}`
+                : ''}
+            </p>
           </div>
-          <div className="progress-state" aria-live="polite">
-            <span className={`progress-dot ${running && !state.done ? 'progress-dot--active' : ''}`} />
-            {state.error ? 'Failed' : state.done ? 'Complete' : running ? 'Streaming' : state.text ? 'Complete' : 'Waiting'}
+          <div className="status-pill" aria-live="polite">
+            <span className={`status-dot ${running && !state.done ? 'status-dot--live' : ''}`} />
+            {state.error ? 'Error' : state.done ? 'Done' : running ? 'Running' : 'Ready'}
           </div>
         </header>
 
-        <div className="answer-panel__body">
+        <div className="panel__body">
           {state.error ? (
-            <p className="inline-error">{state.error}</p>
+            <p className="error-box">{state.error}</p>
           ) : state.text ? (
-            <div className="draco-prose">
+            <div className="prose">
               <ReactMarkdown remarkPlugins={[remarkGfm]}>{state.text}</ReactMarkdown>
             </div>
           ) : (
-            <p className="answer-empty">{running ? 'Waiting for the response…' : 'No response yet.'}</p>
+            <p className="empty-copy">{running ? 'Streaming response…' : 'Submit a prompt to compare live execution.'}</p>
           )}
         </div>
 
-        <footer className="answer-panel__footer">
-          <dl className="metrics-row">
+        <footer className="panel__footer">
+          <dl className="metrics-grid">
             <div>
               <dt>TTFT</dt>
               <dd>{formatMs(state.firstTokenMs ?? state.metrics?.time_to_first_token_ms)}</dd>
@@ -340,7 +419,7 @@ export function App() {
               <dd>{state.metrics ? formatTokens(state.metrics.input_tokens, state.metrics.output_tokens) : '—'}</dd>
             </div>
             <div>
-              <dt>Cost</dt>
+              <dt>Cost (est.)</dt>
               <dd>{state.metrics ? formatCost(state.metrics.estimated_cost_usd) : '—'}</dd>
             </div>
             <div>
@@ -349,22 +428,16 @@ export function App() {
             </div>
           </dl>
           <div className="badge-row">
-            {state.metrics?.cache_hit && (
-              <span className="content-badge content-badge--pass">Cache HIT</span>
-            )}
-            {state.metrics?.stale_reuse && (
-              <span className="content-badge content-badge--stale">STALE REUSE (UNSAFE)</span>
-            )}
-            {state.metrics?.truncated && (
-              <span className="content-badge content-badge--partial">Output truncated</span>
-            )}
+            {state.metrics?.cache_hit && <span className="pill pill--sage">Cache HIT</span>}
+            {state.metrics?.stale_reuse && <span className="pill pill--rose">Stale Reuse (Unsafe)</span>}
+            {state.metrics?.truncated && <span className="pill pill--sand">Truncated</span>}
             {check && (
-              <span className={`content-badge content-badge--${check}`}>
-                {check === 'pass' ? 'Check: pass' : check === 'partial' ? 'Check: partial' : 'Check: n/a'}
+              <span className={`pill pill--${check === 'pass' ? 'sage' : 'sand'}`}>
+                Check: {check}
               </span>
             )}
             {isDraco && state.metrics && !state.metrics.stale_reuse && (
-              <span className="content-badge content-badge--pass">0 stale reuse</span>
+              <span className="pill pill--sage">0 stale reuse</span>
             )}
           </div>
         </footer>
@@ -377,65 +450,112 @@ export function App() {
   const dracoTok = draco.metrics ? formatTokens(draco.metrics.input_tokens, draco.metrics.output_tokens) : '—'
 
   return (
-    <div className="app-shell">
+    <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark" aria-hidden="true">D</div>
+          <div className="brand__mark" aria-hidden="true">D</div>
           <div>
-            <strong>DRACO</strong>
-            <span>Three-Way Fair Benchmark · STANDARD | DKC-LLM | DRACO (GNN + Conformal)</span>
+            <strong>DRACO Research Workbench</strong>
+            <span>Runtime Cost & Latency Optimization in Multi-Agent LLM Systems</span>
           </div>
         </div>
-        <button
-          type="button"
-          className="history-toggle"
-          onClick={() => {
-            setHistoryOpen((prev) => !prev)
-            if (!historyOpen) fetchExperiments()
-          }}
-        >
-          <History size={15} /> Experiments ({experiments.length}) {historyOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-        </button>
+        <nav className="topbar__nav" aria-label="Research panels">
+          <button type="button" className="nav-btn" onClick={() => setGuideOpen((v) => !v)}>
+            <BookOpen size={15} /> Methodology {guideOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+          <button type="button" className="nav-btn" onClick={() => { setAblationOpen((v) => !v); if (!ablation) fetchAblation() }}>
+            <BarChart3 size={15} /> Ablations {ablationOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+          <button type="button" className="nav-btn" onClick={() => { setHistoryOpen((v) => !v); if (!historyOpen) fetchExperiments() }}>
+            <History size={15} /> History ({experiments.length}) {historyOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+        </nav>
       </header>
 
-      <main className="workspace">
-        <section className="prompt-section">
-          <label htmlFor="prompt-input">Prompt (Same base model: openai/gpt-oss-20b across STANDARD, DKC-LLM, and DRACO)</label>
-          <div className="prompt-box">
+      <main className="page">
+        <section className="intro-strip">
+          <h1>Same-Model Fair Evaluation: <span>STANDARD</span> vs. <span>DKC-LLM</span> vs. <span>DRACO</span></h1>
+          <p>
+            All three algorithms run on the exact same free base model (<code>openai/gpt-oss-20b</code>) with live
+            streaming telemetry, sub-millisecond cache timing, and transparent decision explanations.
+          </p>
+        </section>
+
+        {guideOpen && (
+          <section className="info-drawer" aria-label="Research methodology">
+            <div className="info-grid">
+              <div className="info-card info-card--std">
+                <h3>STANDARD (Baseline)</h3>
+                <p>Calls the LLM fresh on every prompt with zero caching, routing, or reuse. Measures exact raw provider latency, token usage, and list-price cost.</p>
+              </div>
+              <div className="info-card info-card--dkc">
+                <h3>DKC-LLM (IEEE Access 2026)</h3>
+                <p>Faithful adaptation of Khaliq &amp; Adebayo: L2-normalized vector cosine search (<code>τ = 0.85</code>), 24h TTL, drift checks, and LFU/LRU eviction. Fast on repeats, but lacks numeric/entity guards—so edits like <code>10 → 15 lakh</code> trigger unsafe stale reuse.</p>
+              </div>
+              <div className="info-card info-card--draco">
+                <h3>DRACO (Proposed Algorithm)</h3>
+                <p>Extends DKC-LLM with a deterministic sensitive-signature guard (numbers, units, dates, negations, entities), a 2-layer message-passing GNN (<code>FastDRACOGNN</code>), finite-sample Split Conformal Prediction (90%), and per-task selective recomputation.</p>
+              </div>
+            </div>
+            <div className="external-links">
+              <span>External Validation References:</span>
+              <a href="https://artificialanalysis.ai" target="_blank" rel="noreferrer">Artificial Analysis <ExternalLink size={12} /></a>
+              <a href="https://phoenix.arize.com" target="_blank" rel="noreferrer">Arize Phoenix (OTel) <ExternalLink size={12} /></a>
+              <a href="https://mlcommons.org" target="_blank" rel="noreferrer">MLPerf Inference <ExternalLink size={12} /></a>
+              <a href="https://console.groq.com/docs/models" target="_blank" rel="noreferrer">Groq Pricing &amp; Limits <ExternalLink size={12} /></a>
+            </div>
+          </section>
+        )}
+
+        <section className="composer-card">
+          <div className="sample-row">
+            <span>Quick scenarios:</span>
+            {SAMPLE_PROMPTS.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                className="sample-chip"
+                onClick={() => setPrompt(item.text)}
+                disabled={running}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <div className="composer">
             <textarea
               id="prompt-input"
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               onKeyDown={(event) => {
-                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-                  runComparison()
-                }
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') runComparison()
               }}
-              placeholder="Enter a prompt or follow-up edit (e.g., Change Rs 10 lakh to Rs 15 lakh)..."
+              placeholder="Enter a prompt or modify a previous requirement (Ctrl+Enter to run)…"
               disabled={running}
             />
             {running ? (
-              <button type="button" className="run-button run-button--stop" onClick={stopRequest}>
+              <button type="button" className="btn btn--stop" onClick={stopRequest}>
                 <Square size={15} /> Stop
               </button>
             ) : (
-              <button type="button" className="run-button" onClick={runComparison} disabled={!prompt.trim()}>
-                <Send size={15} /> Run
+              <button type="button" className="btn btn--primary" onClick={runComparison} disabled={!prompt.trim()}>
+                <Send size={15} /> Compare All 3
               </button>
             )}
           </div>
         </section>
 
-        <section className="pipeline-strip" aria-label="DRACO execution pipeline">
+        <section className="pipeline" aria-label="DRACO execution pipeline">
+          <span className="pipeline__label">DRACO Pipeline</span>
           {PIPELINE_STAGES.map((stage, idx) => {
             const done = activeStage >= PIPELINE_STAGES.length || (activeStage > idx && running)
             const active = running && activeStage === idx
             return (
               <React.Fragment key={stage}>
-                <span className={`pipeline-node ${done ? 'pipeline-node--done' : ''} ${active ? 'pipeline-node--active' : ''}`}>
+                <span className={`stage ${done ? 'stage--done' : ''} ${active ? 'stage--active' : ''}`}>
                   {stage}
                 </span>
-                {idx < PIPELINE_STAGES.length - 1 && <span className="pipeline-arrow">→</span>}
+                {idx < PIPELINE_STAGES.length - 1 && <span className="stage-sep">→</span>}
               </React.Fragment>
             )
           })}
@@ -443,29 +563,32 @@ export function App() {
 
         {error && <p className="page-error" role="alert">{error}</p>}
 
-        <section className="answers-grid answers-grid--three" aria-label="Three-way comparison responses">
+        <section className="panels-grid" aria-label="Three-way live outputs">
           {renderSide('standard', standard)}
           {renderSide('base_paper', dkcLlm)}
           {renderSide('optimized', draco)}
         </section>
 
-        <section className="comparison-section">
-          <h2>Performance Comparison (Same-Model Fair Evaluation)</h2>
-          <div className="comparison-table-wrap">
-            <table className="comparison-table">
+        <section className="section-card">
+          <div className="section-head">
+            <h2>Fair Performance Comparison</h2>
+            <span>Estimated list price · real provider tokens &amp; wall-clock latency</span>
+          </div>
+          <div className="table-wrap">
+            <table className="data-table">
               <thead>
                 <tr>
                   <th>Metric</th>
                   <th>STANDARD</th>
                   <th>DKC-LLM</th>
-                  <th>DRACO</th>
+                  <th>DRACO (Ours)</th>
                   <th>vs. Standard</th>
                   <th>vs. DKC-LLM</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td>Time</td>
+                  <td>Total Latency</td>
                   <td>{formatMs(standard.metrics?.total_ms)}</td>
                   <td>{formatMs(dkcLlm.metrics?.total_ms)}</td>
                   <td>{formatMs(draco.metrics?.total_ms)}</td>
@@ -473,7 +596,7 @@ export function App() {
                   <td>{reductionLabel(summary?.deltas.vs_carc_time_percent)}</td>
                 </tr>
                 <tr>
-                  <td>Tokens</td>
+                  <td>Total Tokens</td>
                   <td>{stdTok}</td>
                   <td>{dkcTok}</td>
                   <td>{dracoTok}</td>
@@ -481,7 +604,7 @@ export function App() {
                   <td>{reductionLabel(summary?.deltas.vs_carc_tokens_percent)}</td>
                 </tr>
                 <tr>
-                  <td>Cost</td>
+                  <td>Estimated Cost</td>
                   <td>{standard.metrics ? formatCost(standard.metrics.estimated_cost_usd) : '—'}</td>
                   <td>{dkcLlm.metrics ? formatCost(dkcLlm.metrics.estimated_cost_usd) : '—'}</td>
                   <td>{draco.metrics ? formatCost(draco.metrics.estimated_cost_usd) : '—'}</td>
@@ -497,10 +620,10 @@ export function App() {
                   <td>{reductionLabel(summary?.deltas.vs_carc_calls_percent)}</td>
                 </tr>
                 <tr>
-                  <td>Cache / Stale Reuse</td>
-                  <td>{standard.metrics ? 'None' : '—'}</td>
+                  <td>Cache Safety</td>
+                  <td>{standard.metrics ? 'No cache' : '—'}</td>
                   <td>{dkcLlm.metrics ? (dkcLlm.metrics.stale_reuse ? 'HIT · STALE!' : dkcLlm.metrics.cache_hit ? 'HIT · Safe' : 'Miss') : '—'}</td>
-                  <td>{draco.metrics ? (draco.metrics.cache_hit ? 'HIT · Guarded' : 'Guarded (0 stale)') : '—'}</td>
+                  <td>{draco.metrics ? (draco.metrics.cache_hit ? 'HIT · Safe' : 'Guarded (0 stale)') : '—'}</td>
                   <td>—</td>
                   <td>—</td>
                 </tr>
@@ -509,30 +632,86 @@ export function App() {
           </div>
         </section>
 
-        <section className="reduction-section">
-          <h2>Execution Decisions & Uncertainty Telemetry {summary?.experiment_id ? `(${summary.experiment_id})` : ''}</h2>
+        <section className="section-card">
+          <div className="section-head">
+            <h2>Execution Decisions &amp; Latency Explanation {summary?.experiment_id ? `· ${summary.experiment_id}` : ''}</h2>
+            <span>Why each algorithm hit, missed, or took its measured time</span>
+          </div>
           {summary && summary.points.length > 0 ? (
-            <ul>
+            <ul className="decision-list">
               {summary.points.map((point, index) => (
                 <li key={index}>{point}</li>
               ))}
             </ul>
           ) : (
-            <p className="reduction-empty">Run a prompt to inspect DKC-LLM cosine similarity, GNN predictions, Conformal 90% intervals, and guarded reuse decisions.</p>
+            <p className="empty-copy">
+              Run any prompt above to see exact provider vs. rate-limit wait breakdowns, DKC-LLM cosine similarity,
+              DRACO sensitive-guard field diffs, and GNN + Conformal 90% intervals.
+            </p>
           )}
         </section>
 
+        {ablationOpen && ablation?.threshold_sweep && (
+          <section className="section-card">
+            <div className="section-head">
+              <h2>Offline Ablation Evidence</h2>
+              <span>DKC-LLM threshold sweep vs. DRACO guard &amp; GNN accuracy on unseen DAGs</span>
+            </div>
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Method</th>
+                    <th>Hit Rate</th>
+                    <th>False Stale Reuse</th>
+                    <th>False Reuse Rate</th>
+                    <th>Safe Recall</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ablation.threshold_sweep.map((row) => (
+                    <tr key={row.method}>
+                      <td>{row.method}</td>
+                      <td>{(row.hit_rate * 100).toFixed(1)}%</td>
+                      <td>{row.false_reuse_count}</td>
+                      <td>{(row.false_reuse_rate * 100).toFixed(1)}%</td>
+                      <td>{(row.safe_recall * 100).toFixed(1)}%</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {ablation.gnn_ablation && (
+              <p className="ablation-note">
+                <strong>GNN vs. Non-GNN Mean Baseline ({ablation.gnn_ablation.test_unseen_dags} unseen DAGs):</strong>{' '}
+                <code>FastDRACOGNN</code> MAE = <strong>{ablation.gnn_ablation.gnn_mae_ms} ms</strong> vs. Mean baseline{' '}
+                <strong>{ablation.gnn_ablation.non_gnn_mean_mae_ms} ms</strong> (<strong>{ablation.gnn_ablation.mae_improvement_pct}% lower error</strong>).
+                {ablation.conformal_ablation && (
+                  <>
+                    {' '}<strong>Conformal (synthetic n={ablation.conformal_ablation.calibration_n}):</strong>{' '}
+                    {(ablation.conformal_ablation.empirical_coverage * 100).toFixed(1)}% empirical coverage vs.{' '}
+                    {(ablation.conformal_ablation.target_coverage * 100).toFixed(0)}% target.
+                  </>
+                )}
+              </p>
+            )}
+          </section>
+        )}
+
         {historyOpen && (
-          <section className="comparison-section">
-            <h2>Experiment History (SQLite Persisted)</h2>
-            <div className="comparison-table-wrap">
-              <table className="comparison-table">
+          <section className="section-card">
+            <div className="section-head">
+              <h2>Experiment History (SQLite Persisted)</h2>
+              <span>Reproducible log of recent 3-way evaluations</span>
+            </div>
+            <div className="table-wrap">
+              <table className="data-table">
                 <thead>
                   <tr>
                     <th>ID</th>
                     <th>Workload</th>
                     <th>Prompt</th>
-                    <th>Standard</th>
+                    <th>STANDARD</th>
                     <th>DKC-LLM</th>
                     <th>DRACO</th>
                   </tr>
@@ -542,14 +721,14 @@ export function App() {
                     <tr key={exp.experiment_id}>
                       <td>{exp.experiment_id}</td>
                       <td>{exp.workload_type}</td>
-                      <td style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis' }}>{exp.prompt_preview}</td>
+                      <td className="clip-cell">{exp.prompt_preview}</td>
                       <td>{formatMs(exp.standard.total_ms)}</td>
                       <td>{formatMs(exp.dkc_llm.total_ms)}{exp.dkc_llm.stale_reuse ? ' (STALE)' : ''}</td>
                       <td>{formatMs(exp.draco.total_ms)}</td>
                     </tr>
                   ))}
                   {experiments.length === 0 && (
-                    <tr><td colSpan={6} style={{ textAlign: 'center' }}>No logged experiments yet.</td></tr>
+                    <tr><td colSpan={6} style={{ textAlign: 'center' }}>No experiments logged yet.</td></tr>
                   )}
                 </tbody>
               </table>

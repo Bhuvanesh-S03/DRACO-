@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any, Awaitable, Callable, Optional
 
-from app.core.dkc_llm import DKCLLMCache
+from app.core.dkc_llm import DKCLLMCache, _vectorize, cosine_similarity
 from app.core.experiments import get_experiment_store
 from app.core.gnn_conformal import DAGNodeFeatures, get_gnn_predictor
 from app.core.llm_client import (
@@ -182,16 +182,36 @@ def _signature_diff_reason(
     return "; ".join(diffs) if diffs else "text changed"
 
 
+_FRESH_INFO = re.compile(
+    r"\b(?:today|tonight|yesterday|right now|latest|breaking|current\s+(?:price|time|weather|score|news|rate)|live\s+score|stock\s+price)\b",
+    re.I,
+)
+
+
 def _find_cache(state: SessionState, prompt: str) -> Optional[CacheEntry]:
+    # Never serve cached answers for explicitly fresh/time-sensitive queries.
+    if _FRESH_INFO.search(prompt):
+        return None
     normalized = _normalize(prompt)
     signature = _sensitive_signature(prompt)
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    q_vec = _vectorize(normalized)
+    best_entry: Optional[CacheEntry] = None
+    best_sim = 0.0
     for entry in state.optimized_cache:
+        # Hard sensitive-field guard: numbers, dates, units, negations, entities must match.
         if entry.sensitive != signature:
             continue
-        if entry.digest == digest or SequenceMatcher(None, entry.normalized, normalized).ratio() >= 0.985:
+        if entry.digest == digest:
             return entry
-    return None
+        ratio = SequenceMatcher(None, entry.normalized, normalized).ratio()
+        if ratio >= 0.96:
+            return entry
+        sim = cosine_similarity(q_vec, _vectorize(entry.normalized))
+        if sim >= 0.85 and sim > best_sim:
+            best_sim = sim
+            best_entry = entry
+    return best_entry
 
 
 def _split_bullets(prompt: str) -> tuple[str, list[str]]:
@@ -517,6 +537,11 @@ async def _predict_decomposition(
                 depth=0,
                 sensitive_count=sum(len(g) for g in _sensitive_signature(tp)),
                 model_speed_prior=speed_prior,
+                in_degree=0,
+                out_degree=1,
+                is_critical_path=(idx == 0 or len(pending_prompts) == 1),
+                cache_similarity=0.0,
+                cache_freshness=1.0,
             )
         )
         ma_edges.append((idx, len(pending_prompts)))
@@ -531,19 +556,24 @@ async def _predict_decomposition(
             depth=1,
             sensitive_count=sum(len(g) for g in _sensitive_signature(synthesis_prompt)),
             model_speed_prior=speed_prior,
+            in_degree=len(pending_prompts),
+            out_degree=0,
+            is_critical_path=True,
+            cache_similarity=0.0,
+            cache_freshness=1.0,
         )
     )
     ma_pred = gnn.predict(ma_nodes, ma_edges, multi_agent_latency, multi_agent_cost)
 
-    ma_lat_upper = ma_pred["latency_ms"]["upper"]
-    ma_cost_upper = ma_pred["cost_usd"]["upper"]
+    ma_lat_upper = ma_pred["latency_ms"]["upper_one_sided"]
+    ma_cost_upper = ma_pred["cost_usd"]["upper_one_sided"]
     dir_lat_pred = direct_pred["latency_ms"]["predicted"]
     dir_cost_pred = direct_pred["cost_usd"]["predicted"]
+    shift_active = ma_pred["latency_ms"]["shift_detected"] or direct_pred["latency_ms"]["shift_detected"]
 
-    # Conformal uncertainty-aware gate: decompose only when the upper bound
-    # beats direct execution by at least 10% on both latency and cost.
-    latency_saving = dir_lat_pred > 0 and ma_lat_upper <= dir_lat_pred * 0.9
-    cost_saving = ma_cost_upper <= dir_cost_pred * 0.9
+    # Conformal uncertainty-aware gate: conservative fallback under distribution shift.
+    latency_saving = (not shift_active) and dir_lat_pred > 0 and ma_lat_upper <= dir_lat_pred * 0.9
+    cost_saving = (not shift_active) and ma_cost_upper <= dir_cost_pred * 0.9
     should_decompose = latency_saving and cost_saving
     reason = (
         "GNN + Conformal (90%) upper bounds predict >=10% lower latency and cost."

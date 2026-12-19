@@ -3,62 +3,107 @@
     {
       "method": "DKC-LLM (tau=0.70)",
       "hit_rate": 1.0,
-      "false_reuse_count": 9,
+      "false_reuse_count": 11,
       "false_reuse_rate": 1.0,
       "safe_recall": 1.0
     },
     {
       "method": "DKC-LLM (tau=0.80)",
       "hit_rate": 1.0,
-      "false_reuse_count": 9,
+      "false_reuse_count": 11,
       "false_reuse_rate": 1.0,
       "safe_recall": 1.0
     },
     {
       "method": "DKC-LLM (tau=0.85)",
       "hit_rate": 1.0,
-      "false_reuse_count": 9,
+      "false_reuse_count": 11,
       "false_reuse_rate": 1.0,
       "safe_recall": 1.0
     },
     {
       "method": "DKC-LLM (tau=0.90)",
-      "hit_rate": 0.688,
-      "false_reuse_count": 4,
-      "false_reuse_rate": 0.444,
+      "hit_rate": 0.722,
+      "false_reuse_count": 6,
+      "false_reuse_rate": 0.545,
       "safe_recall": 1.0
     },
     {
       "method": "DKC-LLM (tau=0.95)",
-      "hit_rate": 0.375,
-      "false_reuse_count": 0,
-      "false_reuse_rate": 0.0,
+      "hit_rate": 0.444,
+      "false_reuse_count": 2,
+      "false_reuse_rate": 0.182,
       "safe_recall": 0.857
     },
     {
-      "method": "DRACO (tau=0.85 + Sensitive Guard)",
-      "hit_rate": 0.312,
+      "method": "DRACO 2.0 (cos>=0.85 + Guard + Fresh)",
+      "hit_rate": 0.278,
       "false_reuse_count": 0,
       "false_reuse_rate": 0.0,
       "safe_recall": 0.714
     }
   ],
   "gnn_ablation": {
-    "train_dags": 30,
-    "test_unseen_dags": 25,
-    "gnn_mae_ms": 39.64,
-    "gnn_rmse_ms": 53.42,
-    "non_gnn_mean_mae_ms": 279.55,
-    "non_gnn_mean_rmse_ms": 321.21,
-    "mae_improvement_pct": 85.8
+    "train_dags": 40,
+    "test_unseen_dags": 30,
+    "gnn_mae_ms": 35.4,
+    "gnn_rmse_ms": 43.0,
+    "non_gnn_mean_mae_ms": 158.35,
+    "non_gnn_mean_rmse_ms": 215.15,
+    "mae_improvement_pct": 77.6,
+    "comparison": [
+      {
+        "model": "Historical Mean",
+        "mae_ms": 158.35,
+        "rmse_ms": 215.15,
+        "r2": -0.0394
+      },
+      {
+        "model": "Moving Average (k=5)",
+        "mae_ms": 179.14,
+        "rmse_ms": 232.58,
+        "r2": -0.2146
+      },
+      {
+        "model": "EMA (alpha=0.3)",
+        "mae_ms": 161.55,
+        "rmse_ms": 216.94,
+        "r2": -0.0568
+      },
+      {
+        "model": "Ridge Regression (tabular)",
+        "mae_ms": 32.09,
+        "rmse_ms": 41.56,
+        "r2": 0.9612
+      },
+      {
+        "model": "Gradient Boosting (sklearn)",
+        "mae_ms": 35.12,
+        "rmse_ms": 46.12,
+        "r2": 0.9522
+      },
+      {
+        "model": "FastDRACOGNN (12-feat GCN)",
+        "mae_ms": 35.4,
+        "rmse_ms": 43.0,
+        "r2": 0.9585,
+        "avg_infer_ms": 0.121
+      }
+    ]
   },
   "conformal_ablation": {
     "target_coverage": 0.9,
+    "splits": 200,
     "calibration_n": 120,
-    "test_trials": 300,
-    "empirical_coverage": 0.85,
-    "mean_interval_width_ms": 334.47,
+    "test_n_per_split": 100,
+    "empirical_coverage": 0.9042,
+    "coverage_std": 0.0392,
+    "coverage_min": 0.77,
+    "coverage_max": 1.0,
+    "mean_interval_width_ms": 366.91,
+    "shift_detected_under_400ms_shift": true,
+    "shift_recent_coverage": 0.25,
     "status": "CONFORMAL_CALIBRATED",
-    "note": "Synthetic Gaussian evaluation (separate from live Groq online calibration)."
+    "note": "200 independent synthetic Gaussian splits (confirms exact finite-sample marginal coverage vs single-draw variance)."
   }
 }

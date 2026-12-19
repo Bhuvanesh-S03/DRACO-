@@ -1,14 +1,17 @@
-"""Fast CPU-only Graph Neural Network (GNN) cost/latency predictor and
-Split Conformal Prediction uncertainty layer for DRACO.
+"""DRACO 2.0 — Fast CPU-only Graph Neural Network (GNN) cost/latency predictor
+and Split Conformal Prediction uncertainty layer with distribution-shift monitoring.
 
 Design goals:
 - Zero GPU / zero heavy torch import startup delay (pure NumPy 2-layer GCN).
 - Sub-millisecond inference (< 0.5 ms per workflow DAG).
-- Online Ridge readout adaptation from real observed Groq execution traces.
-- Finite-sample Split Conformal Prediction intervals (exact order statistic):
+- 12-dimensional workflow node features including DAG topology (depth, in/out
+  degree, critical-path flag), cache similarity & freshness, token/output
+  estimates, reuse indicator, sensitive density, and model speed prior.
+- Online Ridge readout adaptation from real observed execution traces.
+- Exact finite-sample Split Conformal Prediction intervals (order statistic):
     q = Quantile(ceil((n + 1) * (1 - alpha)) / n, residuals)
-- Honest calibration status: reports CALIBRATING while n < min_cal_samples
-  and CONFORMAL_CALIBRATED once enough real observations exist.
+- Uses one-sided upper residuals (_upper_residuals) for safety-bound gating
+  and monitors rolling empirical coverage for distribution shift.
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ from typing import Any, Optional
 import numpy as np
 
 
-FEATURE_DIM = 8
+FEATURE_DIM = 12
 HIDDEN_DIM = 16
 
 
@@ -37,6 +40,11 @@ class DAGNodeFeatures:
     depth: int
     sensitive_count: int
     model_speed_prior: float  # lower is faster (e.g. 0.45 for 20b, 1.0 for 120b)
+    in_degree: int = 0
+    out_degree: int = 0
+    is_critical_path: bool = True
+    cache_similarity: float = 0.0
+    cache_freshness: float = 1.0  # 1.0 = fresh, 0.0 = expired
 
 
 @dataclass
@@ -44,33 +52,54 @@ class ConformalInterval:
     predicted: float
     lower: float
     upper: float
+    upper_one_sided: float
     radius: float
     alpha: float
     calibration_n: int
-    status: str  # "CALIBRATING" | "CONFORMAL_CALIBRATED"
+    status: str  # "CALIBRATING" | "CONFORMAL_CALIBRATED" | "SHIFT_DETECTED"
+    recent_coverage: Optional[float] = None
+    shift_detected: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "predicted": round(self.predicted, 4),
             "lower": round(self.lower, 4),
             "upper": round(self.upper, 4),
+            "upper_one_sided": round(self.upper_one_sided, 4),
             "radius": round(self.radius, 4),
             "coverage": round(1.0 - self.alpha, 2),
             "calibration_n": self.calibration_n,
             "status": self.status,
+            "recent_coverage": round(self.recent_coverage, 3) if self.recent_coverage is not None else None,
+            "shift_detected": self.shift_detected,
         }
 
 
 class SplitConformalCalibrator:
-    """Exact finite-sample Split Conformal Prediction (same math as MAPIE)."""
+    """Exact finite-sample Split Conformal Prediction with shift monitoring."""
 
-    def __init__(self, alpha: float = 0.10, window: int = 200, min_samples: int = 12) -> None:
+    def __init__(
+        self,
+        alpha: float = 0.10,
+        window: int = 200,
+        min_samples: int = 12,
+        shift_window: int = 20,
+        shift_tolerance: float = 0.15,
+    ) -> None:
         self.alpha = min(max(alpha, 0.01), 0.50)
         self.min_samples = min_samples
+        self.shift_tolerance = shift_tolerance
         self._residuals: deque[float] = deque(maxlen=window)
         self._upper_residuals: deque[float] = deque(maxlen=window)
+        self._coverage_hits: deque[int] = deque(maxlen=shift_window)
 
     def add_observation(self, y_true: float, y_pred: float) -> None:
+        # Check coverage against current interval BEFORE adding this point
+        # (online prequential / out-of-sample shift monitor).
+        if self.n >= self.min_samples:
+            q = self._finite_sample_quantile(list(self._residuals))
+            covered = 1 if (y_pred - q <= y_true <= y_pred + q) else 0
+            self._coverage_hits.append(covered)
         err = float(y_true - y_pred)
         self._residuals.append(abs(err))
         self._upper_residuals.append(max(0.0, err))
@@ -78,6 +107,21 @@ class SplitConformalCalibrator:
     @property
     def n(self) -> int:
         return len(self._residuals)
+
+    @property
+    def recent_coverage(self) -> Optional[float]:
+        if len(self._coverage_hits) == 0:
+            return None
+        return float(sum(self._coverage_hits)) / float(len(self._coverage_hits))
+
+    @property
+    def shift_detected(self) -> bool:
+        if len(self._coverage_hits) < 10:
+            return False
+        emp_cov = self.recent_coverage
+        if emp_cov is None:
+            return False
+        return emp_cov < ((1.0 - self.alpha) - self.shift_tolerance)
 
     def _finite_sample_quantile(self, values: list[float]) -> float:
         n = len(values)
@@ -90,14 +134,21 @@ class SplitConformalCalibrator:
 
     def interval(self, y_pred: float, prior_rel_width: float = 0.25, floor_zero: bool = True) -> ConformalInterval:
         n = self.n
+        shift = self.shift_detected
         if n < self.min_samples:
-            # Honest conservative prior while accumulating real calibration traces.
             radius = max(abs(y_pred) * prior_rel_width, 1e-6)
+            upper_one = y_pred + radius
             status = "CALIBRATING"
         else:
             q = self._finite_sample_quantile(list(self._residuals))
+            q_up = self._finite_sample_quantile(list(self._upper_residuals))
             radius = max(q, 1e-6)
-            status = "CONFORMAL_CALIBRATED"
+            upper_one = y_pred + max(q_up, 1e-6)
+            status = "SHIFT_DETECTED" if shift else "CONFORMAL_CALIBRATED"
+            if shift:
+                # Widen conservatively under detected distribution shift.
+                radius = max(radius * 1.25, abs(y_pred) * prior_rel_width)
+                upper_one = max(upper_one, y_pred + radius)
         lower = y_pred - radius
         if floor_zero:
             lower = max(0.0, lower)
@@ -106,10 +157,13 @@ class SplitConformalCalibrator:
             predicted=y_pred,
             lower=lower,
             upper=upper,
+            upper_one_sided=upper_one,
             radius=radius,
             alpha=self.alpha,
             calibration_n=n,
             status=status,
+            recent_coverage=self.recent_coverage,
+            shift_detected=shift,
         )
 
 
@@ -138,6 +192,10 @@ def _encode_nodes(nodes: list[DAGNodeFeatures]) -> np.ndarray:
         feats[i, 5] = node.depth / float(max_depth)
         feats[i, 6] = min(1.0, node.sensitive_count / 10.0)
         feats[i, 7] = node.model_speed_prior
+        feats[i, 8] = min(1.0, (node.in_degree + node.out_degree) / 6.0)
+        feats[i, 9] = 1.0 if node.is_critical_path else 0.0
+        feats[i, 10] = max(0.0, min(1.0, node.cache_similarity))
+        feats[i, 11] = max(0.0, min(1.0, node.cache_freshness))
     return feats
 
 
@@ -149,8 +207,6 @@ class FastDRACOGNN:
         self._lock = threading.Lock()
         self._ridge_lambda = ridge_lambda
 
-        # Fixed well-conditioned random projection GCN layers (Extreme-Learning GNN)
-        # so the hidden message-passing basis stays fast & deterministic on CPU.
         scale1 = math.sqrt(2.0 / (FEATURE_DIM + HIDDEN_DIM))
         scale2 = math.sqrt(2.0 / (HIDDEN_DIM + HIDDEN_DIM))
         self.w1 = rng.normal(0.0, scale1, size=(FEATURE_DIM, HIDDEN_DIM))
@@ -158,7 +214,7 @@ class FastDRACOGNN:
         self.w2 = rng.normal(0.0, scale2, size=(HIDDEN_DIM, HIDDEN_DIM))
         self.b2 = np.zeros(HIDDEN_DIM, dtype=np.float64)
 
-        self._emb_dim = HIDDEN_DIM * 2 + 4  # mean + max pool + 4 explicit structural scalars
+        self._emb_dim = HIDDEN_DIM * 2 + 5  # mean + max pool + 5 structural scalars
         self._w_lat: Optional[np.ndarray] = None
         self._w_cost: Optional[np.ndarray] = None
         self._x_hist: deque[np.ndarray] = deque(maxlen=250)
@@ -175,7 +231,7 @@ class FastDRACOGNN:
         for src, dst in edges:
             if 0 <= src < n and 0 <= dst < n:
                 adj[src, dst] = 1.0
-                adj[dst, src] = 1.0  # undirected message passing across dependency edges
+                adj[dst, src] = 1.0
         a_hat = _normalize_adj(adj)
         h1 = _relu(a_hat @ x @ self.w1 + self.b1)
         h2 = _relu(a_hat @ h1 @ self.w2 + self.b2)
@@ -189,7 +245,11 @@ class FastDRACOGNN:
         avg_speed = sum(nd.model_speed_prior for nd in nodes if not nd.is_reused) / float(
             max(1, pending_nodes)
         )
-        scalars = np.array([float(pending_nodes), reused_frac, total_est_tok, avg_speed], dtype=np.float64)
+        cp_nodes = sum(1 for nd in nodes if nd.is_critical_path and not nd.is_reused)
+        scalars = np.array(
+            [float(pending_nodes), reused_frac, total_est_tok, avg_speed, float(cp_nodes)],
+            dtype=np.float64,
+        )
         return np.concatenate([pooled_mean, pooled_max, scalars])
 
     def _fit_readout(self) -> None:
@@ -218,7 +278,6 @@ class FastDRACOGNN:
             if self._w_lat is not None and n_obs >= 3:
                 gnn_lat = float(emb @ self._w_lat)
                 gnn_cost = float(emb @ self._w_cost)
-                # Smoothly blend prior -> learned GNN as real traces accumulate from Call 1.
                 blend = min(1.0, n_obs / 8.0)
                 pred_lat = max(50.0, blend * max(50.0, gnn_lat) + (1.0 - blend) * prior_latency_ms)
                 pred_cost = max(0.0, blend * max(0.0, gnn_cost) + (1.0 - blend) * prior_cost_usd)
@@ -236,6 +295,7 @@ class FastDRACOGNN:
             "inference_ms": round(infer_ms, 3),
             "node_count": len(nodes),
             "edge_count": len(edges),
+            "feature_dim": FEATURE_DIM,
             "latency_ms": lat_iv.to_dict(),
             "cost_usd": cost_iv.to_dict(),
             "_embedding": emb,
@@ -261,7 +321,6 @@ class FastDRACOGNN:
             self._fit_readout()
 
 
-# Process-wide singleton predictor (shared across sessions in this worker).
 _GLOBAL_GNN: Optional[FastDRACOGNN] = None
 _GLOBAL_LOCK = threading.Lock()
 
