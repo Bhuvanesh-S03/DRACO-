@@ -89,6 +89,7 @@ const emptySide = (): SideState => ({
 
 function formatMs(value: number | null | undefined): string {
   if (value === null || value === undefined) return '—'
+  if (value > 0 && value < 10) return `${value.toFixed(2)} ms`
   return `${Math.round(value).toLocaleString()} ms`
 }
 

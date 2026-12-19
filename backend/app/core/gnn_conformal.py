@@ -218,8 +218,8 @@ class FastDRACOGNN:
             if self._w_lat is not None and n_obs >= 3:
                 gnn_lat = float(emb @ self._w_lat)
                 gnn_cost = float(emb @ self._w_cost)
-                # Smoothly blend prior -> learned GNN as real traces accumulate.
-                blend = min(1.0, n_obs / 15.0)
+                # Smoothly blend prior -> learned GNN as real traces accumulate from Call 1.
+                blend = min(1.0, n_obs / 8.0)
                 pred_lat = max(50.0, blend * max(50.0, gnn_lat) + (1.0 - blend) * prior_latency_ms)
                 pred_cost = max(0.0, blend * max(0.0, gnn_cost) + (1.0 - blend) * prior_cost_usd)
                 mode = "gnn_online_ridge"

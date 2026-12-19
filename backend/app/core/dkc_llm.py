@@ -82,6 +82,7 @@ class DKCLookupResult:
     stale_reuse: bool = False
     evicted_count: int = 0
     matched_query: Optional[str] = None
+    lookup_ms: float = 0.0
     reason: str = "miss"
 
 
@@ -128,6 +129,7 @@ class DKCLLMCache:
         current_sensitive_sig: Any = None,
         now: Optional[float] = None,
     ) -> DKCLookupResult:
+        t0 = time.perf_counter()
         self.total_lookups += 1
         ts = time.time() if now is None else now
         q_vec = _vectorize(query)
@@ -140,12 +142,14 @@ class DKCLLMCache:
                 best_sim = sim
                 best_idx = idx
 
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         if best_idx < 0 or best_sim < self.threshold:
             return DKCLookupResult(
                 hit=False,
                 similarity=round(best_sim, 4),
                 threshold=self.threshold,
-                reason=f"Cache miss (max cosine={best_sim:.3f} < {self.threshold:.2f})",
+                lookup_ms=elapsed_ms,
+                reason=f"Cache miss (max cosine={best_sim:.3f} < {self.threshold:.2f}, {elapsed_ms:.2f} ms)",
             )
 
         entry = self.entries[best_idx]
@@ -159,6 +163,7 @@ class DKCLLMCache:
                 similarity=round(best_sim, 4),
                 threshold=self.threshold,
                 ttl_expired=True,
+                lookup_ms=elapsed_ms,
                 reason=f"TTL expired (> {int(self.ttl_seconds)}s); revalidating.",
             )
 
@@ -171,6 +176,7 @@ class DKCLLMCache:
                 similarity=round(best_sim, 4),
                 threshold=self.threshold,
                 drift_detected=True,
+                lookup_ms=elapsed_ms,
                 reason=f"Semantic drift detected ({entry.knowledge_version} -> {knowledge_version}); revalidating.",
             )
 
@@ -184,7 +190,7 @@ class DKCLLMCache:
             and entry.sensitive_sig != current_sensitive_sig
         )
         reason = (
-            f"DKC-LLM hit (cosine={best_sim:.3f} >= {self.threshold:.2f})"
+            f"DKC-LLM hit (cosine={best_sim:.3f} >= {self.threshold:.2f}, {elapsed_ms:.2f} ms)"
             + (" — STALE REUSE: sensitive fact changed!" if stale else " (fresh).")
         )
         return DKCLookupResult(
@@ -194,6 +200,7 @@ class DKCLLMCache:
             threshold=self.threshold,
             stale_reuse=stale,
             matched_query=entry.query,
+            lookup_ms=elapsed_ms,
             reason=reason,
         )
 

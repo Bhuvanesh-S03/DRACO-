@@ -170,6 +170,18 @@ def _sensitive_signature(text: str) -> tuple[tuple[str, ...], ...]:
     return numbers, dates, units, negations, entities
 
 
+def _signature_diff_reason(
+    prev_sig: tuple[tuple[str, ...], ...],
+    cur_sig: tuple[tuple[str, ...], ...],
+) -> str:
+    labels = ("numbers", "dates", "units", "negations", "entities")
+    diffs = []
+    for name, a, b in zip(labels, prev_sig, cur_sig):
+        if a != b:
+            diffs.append(f"{name}: {list(a)} -> {list(b)}")
+    return "; ".join(diffs) if diffs else "text changed"
+
+
 def _find_cache(state: SessionState, prompt: str) -> Optional[CacheEntry]:
     normalized = _normalize(prompt)
     signature = _sensitive_signature(prompt)
@@ -785,8 +797,8 @@ async def stream_comparison(
             content_check = _content_check(merged_prompt, lookup.answer)
             metrics = _usage_metrics(client, model, 0, 0, 0, 0.0, 0.0)
             metrics.update({
-                "time_to_first_token_ms": round(first_token[0], 2) if first_token[0] is not None else None,
-                "total_ms": round((time.monotonic() - started) * 1000, 2),
+                "time_to_first_token_ms": round(lookup.lookup_ms, 2),
+                "total_ms": round(lookup.lookup_ms, 2),
                 "content_check": content_check,
                 "truncated": False,
                 "cache_hit": True,
@@ -858,6 +870,7 @@ async def stream_comparison(
         started = time.monotonic()
         first_token: list[Optional[float]] = [None]
         planning_started = time.monotonic()
+        planning_started_pc = time.perf_counter()
         signature = _sensitive_signature(
             merged_prompt if value_changed or not history else f"{merged_prompt}\n{prompt}"
         )
@@ -880,15 +893,17 @@ async def stream_comparison(
                 "validation",
                 (time.monotonic() - validation_started) * 1000,
             )
+            cache_elapsed_ms = round((time.perf_counter() - planning_started_pc) * 1000.0, 2) if "planning_started_pc" in locals() else round((time.monotonic() - started) * 1000, 2)
             metrics = _usage_metrics(client, model, 0, 0, 0, 0)
             metrics.update({
-                "time_to_first_token_ms": round(first_token[0], 2) if first_token[0] is not None else None,
-                "total_ms": round((time.monotonic() - started) * 1000, 2),
+                "time_to_first_token_ms": cache_elapsed_ms,
+                "total_ms": cache_elapsed_ms,
                 "content_check": content_check,
                 "truncated": False,
+                "cache_hit": True,
                 "stage_timings_ms": dict(stage_timings["optimized"]),
                 "stage_usage": {},
-                "execution_plan": {"route": "cache", "reason": "Session cache hit."},
+                "execution_plan": {"route": "cache", "reason": f"Safe session cache hit ({cache_elapsed_ms:.2f} ms, matching sensitive signature)."},
             })
             metadata["optimized"]["cache_hit"] = True
             return metrics
@@ -1241,10 +1256,30 @@ async def stream_comparison(
         "vs_carc_calls_percent": _delta(base_paper.get("llm_calls"), optimized.get("llm_calls")),
     }
     points: list[str] = []
+    # Explicit per-algorithm decision & latency breakdown
+    std_ms = standard.get("total_ms")
+    std_rl = standard.get("rate_limit_wait_ms") or 0.0
+    std_q = standard.get("queue_wait_ms") or 0.0
+    if isinstance(std_ms, (int, float)):
+        std_prov = max(0.0, std_ms - std_rl - std_q)
+        points.append(
+            f"STANDARD ({std_ms:.0f} ms): Uncached direct call "
+            f"(provider={std_prov:.0f} ms, queue={std_q:.0f} ms, rate-limit wait={std_rl:.0f} ms)."
+        )
+    dkc_plan = base_paper.get("execution_plan") or {}
+    if dkc_plan.get("reason"):
+        points.append(f"DKC-LLM: {dkc_plan['reason']}")
     if metadata["base_paper"].get("stale_reuse"):
-        points.append("DKC-LLM static cosine threshold (tau=0.85) triggered STALE REUSE on a modified fact/entity; DRACO detected the sensitive change and recomputed safely.")
+        prev_entry = state.optimized_cache[1] if len(state.optimized_cache) >= 2 else (state.optimized_cache[0] if state.optimized_cache else None)
+        diff_txt = _signature_diff_reason(
+            prev_entry.sensitive if prev_entry is not None else ((), (), (), (), ()),
+            _sensitive_signature(cache_prompt),
+        )
+        points.append(
+            f"Why DRACO missed while DKC-LLM hit: DRACO sensitive guard blocked reuse ({diff_txt}) to prevent stale output."
+        )
     if metadata["optimized"].get("cache_hit"):
-        points.append("Reused the optimized response from this session without another LLM call.")
+        points.append("DRACO: Exact/safe session cache hit (matching sensitive signature, served from local RAM).")
     execution_plan = metadata["optimized"].get("execution_plan", {})
     if execution_plan.get("route") == "direct" and execution_plan.get("reason"):
         points.append(f"Bypassed decomposition: {execution_plan['reason']}")
